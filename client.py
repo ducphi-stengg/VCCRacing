@@ -335,58 +335,45 @@ def calculate_steering_angle(segmented_image: np.ndarray) -> Tuple[int, np.ndarr
     Returns:
         Tuple of (steering angle command, visualization image)
     """
-    # Get image dimensions
     height, width = segmented_image.shape[:2]
-
-    # Create visualization image
     vis_image = segmented_image.copy()
 
-    # Define road color in BGR format (magenta/purple road)
-    road_color_bgr = np.array([255, 21, 180])
-
-    # Create mask for road color (with some tolerance)
     lower_bound = np.array([240, 10, 165])
     upper_bound = np.array([255, 35, 195])
     road_mask = cv2.inRange(segmented_image, lower_bound, upper_bound)
 
-    # Focus on bottom half of image (closer road region for steering)
-    roi_height = height // 2
-    roi = road_mask[roi_height:, :]
-
-    # Draw ROI boundary
-    cv2.line(vis_image, (0, roi_height), (width, roi_height), (0, 255, 255), 2)
-
-    # Find road center using moments
-    moments = cv2.moments(roi)
-
-    # Image center
     image_center = width // 2
-
-    # Draw image center line
     cv2.line(vis_image, (image_center, 0), (image_center, height), (0, 255, 0), 2)
 
-    if moments['m00'] == 0:
-        # No road detected, go straight
+    # Define multiple ROIs
+    thirds = height // 3
+    roi_weights = [0.6, 0.3, 0.1]
+    centroids = []
+    for i, w in enumerate(roi_weights):
+        y_start = height - (i + 1) * thirds
+        y_end = height - i * thirds
+        roi = road_mask[y_start:y_end, :]
+        m = cv2.moments(roi)
+        if m['m00'] > 0:
+            cx = int(m['m10'] / m['m00'])
+            cy = int(m['m01'] / m['m00']) + y_start
+            centroids.append((cx, cy, w))
+            cv2.circle(vis_image, (cx, cy), 5, (0, 0, 255), -1)
+
+    if not centroids:
         cv2.putText(vis_image, "NO ROAD DETECTED", (10, 30),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         return 0, vis_image
 
-    # Calculate centroid of detected road
-    cx = int(moments['m10'] / moments['m00'])
-    cy = int(moments['m01'] / moments['m00']) + roi_height
+    # Weighted average of centroids
+    sum_w = sum(w for _, _, w in centroids)
+    cx = int(sum((cx * w for cx, _, w in centroids)) / sum_w)
+    cy = int(sum((cy * w for _, cy, w in centroids)) / sum_w)
 
-    # Draw road centroid
-    cv2.circle(vis_image, (cx, cy), 8, (0, 0, 255), -1)
-    cv2.circle(vis_image, (cx, cy), 10, (255, 255, 255), 2)
-
-    # Draw steering direction line
+    cv2.circle(vis_image, (cx, cy), 8, (255, 255, 255), 2)
     cv2.line(vis_image, (image_center, height - 10), (cx, cy), (0, 255, 255), 3)
-    cv2.arrowedLine(vis_image, (image_center, height - 10), (cx, cy), (0, 255, 255), 2, tipLength=0.3)
 
-    # Calculate offset from center
     offset = cx - image_center
-
-    # Convert offset to steering angle (-25 to +25)
     max_angle = 25
     steering_angle = int(np.clip(offset / (width / 2) * max_angle, -max_angle, max_angle))
 
@@ -423,7 +410,7 @@ def main():
                 state = client.get_state_data()
                 raw_image = client.get_raw_image()
                 segmented_image = client.get_segmented_image()
-
+                
                 # Calculate steering angle from segmented image
                 steering_angle, vis_image = calculate_steering_angle(segmented_image)
 
@@ -434,7 +421,7 @@ def main():
                 cv2.imshow('Steering Visualization', vis_image)
 
                 # Send control commands (max speed: 90, max angle: ±25)
-                client.set_control(speed=20, angle=steering_angle)
+                client.set_control(speed=40, angle=steering_angle)
 
                 # Exit on 'q' key
                 key = cv2.waitKey(1)
