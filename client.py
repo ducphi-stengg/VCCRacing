@@ -1,453 +1,504 @@
 """
-Autonomous Vehicle Client
+Autonomous Vehicle Client - Improved Control
 
-A client for connecting to and controlling an autonomous vehicle simulation,
-retrieving state data and camera images (raw and segmented).
+Features:
+- Multi-point look-ahead for better turn anticipation
+- Predictive speed control (slows down BEFORE curves)
+- Pure Pursuit inspired steering
+- Curvature-based speed adjustment
+
+Usage:
+    python client_improved.py
+    python client_improved.py --max-speed 35
 """
 
 import socket
 import json
 import argparse
-from typing import Dict, Any, Optional, Tuple
-from dataclasses import dataclass
 import cv2
 import numpy as np
+import time
+from collections import deque
+from traffic_detector import TrafficDetector, create_detector_for_simulation
+from turn_controller import TurnController
 
 
-@dataclass
-class CommandMode:
-    """Command mode constants for vehicle communication."""
-    STATE_DATA = 185  # Request vehicle state data
-    RAW_IMAGE = 203   # Request raw camera image
-    SEGMENTED_IMAGE = 31  # Request segmented camera image
+# =============================================================================
+# MULTI-POINT ROAD DETECTOR
+# =============================================================================
+
+class RoadDetector:
+    """
+    Detects road at multiple look-ahead distances.
+    
+    Returns points showing where the road is going,
+    not just where it currently is.
+    """
+    
+    def __init__(self):
+        # Road color (magenta) - adjust if needed
+        self.lower = np.array([240, 10, 165])
+        self.upper = np.array([255, 35, 195])
+        
+        # Look-ahead regions - LOOK FURTHER AHEAD for early turn detection
+        # Format: (start%, end%, weight)
+        self.regions = [
+            (0.20, 0.35, 0.6),   # FAR - see turns early! (highest weight now)
+            (0.40, 0.55, 0.3),   # MID - prepare for turn
+            (0.65, 0.80, 0.1),   # NEAR - small correction only
+        ]
+    
+    def detect(self, segmented_image):
+        """
+        Detect road position at multiple distances.
+        
+        Returns:
+            road_points: list of (x, y) positions at each look-ahead
+            weighted_offset: single offset value for steering
+            curvature: how curved the road is (0=straight, 1=sharp turn)
+        """
+        height, width = segmented_image.shape[:2]
+        center_x = width // 2
+        
+        # Create road mask
+        road_mask = cv2.inRange(segmented_image, self.lower, self.upper)
+        
+        road_points = []
+        offsets = []
+        weights = []
+        
+        for (start_pct, end_pct, weight) in self.regions:
+            y_start = int(height * start_pct)
+            y_end = int(height * end_pct)
+            roi = road_mask[y_start:y_end, :]
+            
+            moments = cv2.moments(roi)
+            
+            if moments['m00'] > 0:
+                road_x = int(moments['m10'] / moments['m00'])
+                road_y = int(moments['m01'] / moments['m00']) + y_start
+                road_points.append((road_x, road_y))
+                offsets.append(road_x - center_x)
+                weights.append(weight)
+            else:
+                road_points.append(None)
+        
+        # Calculate weighted offset
+        if offsets:
+            total_weight = sum(weights)
+            weighted_offset = sum(o * w for o, w in zip(offsets, weights)) / total_weight
+        else:
+            weighted_offset = 0
+        
+        # Calculate curvature (how much the road bends)
+        curvature = self._calculate_curvature(offsets, width)
+        
+        return road_points, weighted_offset, curvature
+    
+    def _calculate_curvature(self, offsets, width):
+        """
+        Calculate road curvature from offsets at different distances.
+        
+        High curvature = road is turning sharply
+        Low curvature = road is straight
+        """
+        if len(offsets) < 2:
+            return 0
+        
+        # Curvature = difference between far and near offsets
+        # Normalized to 0-1 range
+        offset_diff = abs(offsets[0] - offsets[-1]) if len(offsets) >= 2 else 0
+        curvature = min(offset_diff / (width * 0.3), 1.0)
+        
+        return curvature
 
 
-class AVClientError(Exception):
-    """Base exception for AV Client errors."""
-    pass
+# =============================================================================
+# PREDICTIVE SPEED CONTROLLER
+# =============================================================================
+
+class PredictiveSpeedController:
+    """
+    Adjusts speed based on:
+    1. Current steering angle
+    2. Upcoming road curvature (slows down BEFORE turns)
+    3. Smooth acceleration/deceleration
+    
+    Strategy: FAST on straights, SLOW only on real curves
+    """
+    
+    def __init__(self, max_speed=30, min_speed=12):
+        self.max_speed = max_speed
+        self.min_speed = min_speed
+        self.current_speed = min_speed
+        
+        # History for smooth transitions
+        self.curvature_history = deque(maxlen=5)  # Shorter history = faster response
+    
+    def compute(self, steering_angle, curvature):
+        """
+        Calculate target speed.
+        
+        Args:
+            steering_angle: current steering (-25 to 25)
+            curvature: upcoming road curvature (0 to 1)
+        """
+        # Track curvature history
+        self.curvature_history.append(curvature)
+        avg_curvature = sum(self.curvature_history) / len(self.curvature_history)
+        
+        # Normalize steering (0 = straight, 1 = max turn)
+        steering_norm = abs(steering_angle) / 25.0
+        
+        # Only slow down for REAL curves (threshold approach)
+        # Small corrections (< 8°) = full speed
+        # Medium turns (8-15°) = moderate slow
+        # Sharp turns (> 15°) = significant slow
+        
+        if steering_norm < 0.3:  # < ~8° - straight enough
+            steering_factor = 1.0
+        elif steering_norm < 0.6:  # 8-15° - moderate curve
+            steering_factor = 0.7
+        else:  # > 15° - sharp curve
+            steering_factor = 0.4
+        
+        # Curvature factor - only slow for significant upcoming curves
+        if avg_curvature < 0.2:  # Road is mostly straight ahead
+            curvature_factor = 1.0
+        elif avg_curvature < 0.5:  # Moderate curve ahead
+            curvature_factor = 0.75
+        else:  # Sharp curve ahead
+            curvature_factor = 0.5
+        
+        # Combined factor
+        speed_factor = min(steering_factor, curvature_factor)
+        
+        # Calculate target speed
+        speed_range = self.max_speed - self.min_speed
+        target_speed = self.min_speed + speed_range * speed_factor
+        
+        # Smooth speed changes
+        if target_speed < self.current_speed:
+            # Braking - respond quickly
+            alpha = 0.4
+        else:
+            # Accelerating - faster now (was 0.1)
+            alpha = 0.25
+        
+        self.current_speed = alpha * target_speed + (1 - alpha) * self.current_speed
+        
+        return int(self.current_speed)
 
 
-class ConnectionError(AVClientError):
-    """Raised when connection to server fails."""
-    pass
+# =============================================================================
+# PURE PURSUIT STEERING
+# =============================================================================
+
+class PurePursuitSteering:
+    """
+    Pure Pursuit inspired steering controller.
+    
+    - Fast response to big errors (obstacles, sharp turns)
+    - Smooth on straights (no oscillation)
+    """
+    
+    def __init__(self):
+        self.prev_angle = 0
+        self.prev_error = 0
+        self.last_time = time.time()
+        self.error_history = deque(maxlen=5)
+    
+    def compute(self, weighted_offset, road_points, image_width, curvature):
+        current_time = time.time()
+        dt = max(current_time - self.last_time, 0.01)
+        self.last_time = current_time
+        
+        # Normalize offset to steering range
+        max_offset = image_width / 2
+        normalized_error = (weighted_offset / max_offset) * 25
+        
+        # Track error history to detect oscillation
+        self.error_history.append(normalized_error)
+        
+        # Detect oscillation: error keeps changing sign
+        is_oscillating = False
+        if len(self.error_history) >= 3:
+            signs = [np.sign(e) for e in self.error_history]
+            sign_changes = sum(1 for i in range(1, len(signs)) if signs[i] != signs[i-1])
+            is_oscillating = sign_changes >= 2 and abs(normalized_error) < 8
+        
+        # Calculate error magnitude
+        error_magnitude = abs(normalized_error)
+        
+        # Adaptive Kp: 
+        # - High for big errors (need to turn NOW)
+        # - Lower for small errors (prevent oscillation)
+        if error_magnitude > 12:
+            kp = 0.9  # Big error - react strongly
+        elif error_magnitude > 6:
+            kp = 0.7  # Medium error
+        else:
+            kp = 0.5  # Small error - gentle
+        
+        # Derivative term
+        derivative = (normalized_error - self.prev_error) / dt
+        kd = 0.15
+        
+        # Calculate raw steering
+        steering = kp * normalized_error + kd * derivative
+        
+        # Clamp
+        steering = np.clip(steering, -25, 25)
+        
+        # Adaptive smoothing based on situation
+        if error_magnitude > 15:
+            # Emergency - react immediately
+            alpha = 0.9
+        elif error_magnitude > 10:
+            # Sharp turn - fast response
+            alpha = 0.75
+        elif is_oscillating:
+            # Oscillating - heavy smoothing to stabilize
+            alpha = 0.2
+        elif error_magnitude > 5:
+            # Medium correction
+            alpha = 0.5
+        else:
+            # Small correction - smooth
+            alpha = 0.35
+        
+        # Apply smoothing
+        steering = alpha * steering + (1 - alpha) * self.prev_angle
+        
+        # Update state
+        self.prev_error = normalized_error
+        self.prev_angle = steering
+        
+        return int(steering)
 
 
-class DataRetrievalError(AVClientError):
-    """Raised when data retrieval fails."""
-    pass
-
+# =============================================================================
+# AV CLIENT
+# =============================================================================
 
 class AVClient:
-    """
-    Client for autonomous vehicle simulation control and data retrieval.
-
-    Manages connection to vehicle server, sends control commands,
-    and retrieves state data and camera images.
-    """
-
-    MAX_DGRAM = 2**16  # Maximum datagram size for socket operations
-
-    def __init__(self, host: str = '127.0.0.1', port: int = 11000, timeout: float = 5.0):
-        """
-        Initialize AV Client.
-
-        Args:
-            host: Server hostname or IP address
-            port: Server port number
-            timeout: Socket timeout in seconds (default: 5.0)
-        """
+    """Client for AV simulation."""
+    
+    def __init__(self, host='127.0.0.1', port=11000, timeout=5.0):
         self.host = host
         self.port = port
         self.timeout = timeout
-        self.socket: Optional[socket.socket] = None
+        self.socket = None
         self.speed_cmd = 0
         self.angle_cmd = 0
-
-    def connect(self) -> None:
-        """
-        Establish connection to vehicle server.
-
-        Raises:
-            ConnectionError: If connection fails
-        """
-        try:
-            self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.socket.settimeout(self.timeout)
-            self.socket.connect((self.host, self.port))
-            print(f"Connected to vehicle server at {self.host}:{self.port}")
-        except socket.error as e:
-            raise ConnectionError(f"Failed to connect to {self.host}:{self.port}: {e}")
-
-    def disconnect(self) -> None:
-        """Close connection to vehicle server."""
+    
+    def connect(self):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.settimeout(self.timeout)
+        self.socket.connect((self.host, self.port))
+        print(f"Connected to {self.host}:{self.port}")
+    
+    def disconnect(self):
         if self.socket:
-            try:
-                self.socket.close()
-                print("Disconnected from vehicle server")
-            except socket.error as e:
-                print(f"Error closing socket: {e}")
-            finally:
-                self.socket = None
-
+            self.socket.close()
+            self.socket = None
+    
     def __enter__(self):
-        """Context manager entry - establish connection."""
         self.connect()
         return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        """Context manager exit - clean up connection."""
+    
+    def __exit__(self, *args):
         self.disconnect()
-        return False
-
-    def set_control(self, speed: int, angle: int) -> None:
-        """
-        Set vehicle control commands.
-
-        Args:
-            speed: Speed command (max 90)
-            angle: Steering angle command (max ±25)
-        """
-        self.speed_cmd = speed
-        self.angle_cmd = angle
-
-    def _create_command_json(self, mode: int) -> bytes:
-        """
-        Create JSON command for server communication.
-
-        Args:
-            mode: Command mode (STATE_DATA, RAW_IMAGE, or SEGMENTED_IMAGE)
-
-        Returns:
-            JSON command as bytes
-        """
-        cmd: Dict[str, Any] = {'Cmd': mode}
-
-        if mode == CommandMode.STATE_DATA:
+    
+    def set_control(self, speed, angle):
+        self.speed_cmd = max(0, min(90, speed))
+        self.angle_cmd = max(-25, min(25, angle))
+    
+    def _send_command(self, cmd_type):
+        cmd = {'Cmd': cmd_type}
+        if cmd_type == 185:
             cmd['Speed'] = self.speed_cmd
             cmd['Angle'] = self.angle_cmd
-
-        return json.dumps(cmd).encode('utf-8')
-
-    def _receive_data(self, expected_length: int) -> bytes:
-        """
-        Receive data from socket with length validation.
-
-        Args:
-            expected_length: Expected number of bytes to receive
-
-        Returns:
-            Received data bytes
-
-        Raises:
-            DataRetrievalError: If data reception fails
-        """
-        if not self.socket:
-            raise DataRetrievalError("Not connected to server")
-
+        self.socket.sendall(json.dumps(cmd).encode('utf-8'))
+    
+    def _receive_data(self, length):
         data = b''
-        try:
-            while len(data) < expected_length:
-                to_read = expected_length - len(data)
-                chunk = self.socket.recv(
-                    min(self.MAX_DGRAM, to_read)
-                )
-                if not chunk:
-                    raise DataRetrievalError("Connection closed by server")
-                data += chunk
-        except socket.error as e:
-            raise DataRetrievalError(f"Socket error during data reception: {e}")
-
+        while len(data) < length:
+            chunk = self.socket.recv(min(65536, length - len(data)))
+            if not chunk:
+                raise Exception("Connection closed")
+            data += chunk
         return data
-
-    def get_state_data(self) -> Dict[str, Any]:
-        """
-        Retrieve current vehicle state data.
-
-        Returns:
-            Dictionary containing vehicle state information
-
-        Raises:
-            DataRetrievalError: If state data retrieval fails
-        """
-        if not self.socket:
-            raise DataRetrievalError("Not connected to server")
-
-        try:
-            # Send state data request
-            # print("[DEBUG] Sending state data request...")
-            self.socket.sendall(self._create_command_json(CommandMode.STATE_DATA))
-
-            # Receive data length
-            # print("[DEBUG] Waiting for data length...")
-            length_bytes = self.socket.recv(8)
-            if len(length_bytes) != 8:
-                raise DataRetrievalError("Failed to receive data length")
-
-            data_length = int.from_bytes(length_bytes, "big")
-            # print(f"[DEBUG] Expecting {data_length} bytes of state data")
-
-            # Receive state data
-            data = self._receive_data(data_length)
-            # print("[DEBUG] State data received successfully")
-            return json.loads(data)
-
-        except socket.timeout:
-            raise DataRetrievalError("Timeout waiting for state data from server")
-        except json.JSONDecodeError as e:
-            raise DataRetrievalError(f"Invalid JSON response: {e}")
-        except socket.error as e:
-            raise DataRetrievalError(f"Socket error: {e}")
-
-    def get_image(self, mode: int) -> np.ndarray:
-        """
-        Retrieve camera image from vehicle.
-
-        Args:
-            mode: Image mode (RAW_IMAGE or SEGMENTED_IMAGE)
-
-        Returns:
-            Image as numpy array
-
-        Raises:
-            DataRetrievalError: If image retrieval fails
-            ValueError: If invalid mode specified
-        """
-        if mode not in (CommandMode.RAW_IMAGE, CommandMode.SEGMENTED_IMAGE):
-            raise ValueError(f"Invalid image mode: {mode}")
-
-        if not self.socket:
-            raise DataRetrievalError("Not connected to server")
-
-        image_type = "raw" if mode == CommandMode.RAW_IMAGE else "segmented"
-
-        try:
-            # Send image request
-            # print(f"[DEBUG] Sending {image_type} image request...")
-            self.socket.sendall(self._create_command_json(mode))
-
-            # Receive data length
-            # print(f"[DEBUG] Waiting for {image_type} image length...")
-            length_bytes = self.socket.recv(8)
-            if len(length_bytes) != 8:
-                raise DataRetrievalError("Failed to receive data length")
-
-            data_length = int.from_bytes(length_bytes, "big")
-            # print(f"[DEBUG] Expecting {data_length} bytes of {image_type} image data")
-
-            # Receive image data
-            data = self._receive_data(data_length)
-
-            # Decode image
-            # print(f"[DEBUG] Decoding {image_type} image...")
-            image = cv2.imdecode(
-                np.frombuffer(data, np.uint8),
-                cv2.IMREAD_UNCHANGED
-            )
-
-            if image is None:
-                raise DataRetrievalError("Failed to decode image data")
-
-            # print(f"[DEBUG] {image_type.capitalize()} image received successfully")
-            return image
-
-        except socket.timeout:
-            raise DataRetrievalError(f"Timeout waiting for {image_type} image from server")
-        except socket.error as e:
-            raise DataRetrievalError(f"Socket error: {e}")
-
-    def get_raw_image(self) -> np.ndarray:
-        """
-        Retrieve raw camera image.
-
-        Returns:
-            Raw camera image as numpy array
-        """
-        return self.get_image(CommandMode.RAW_IMAGE)
-
-    def get_segmented_image(self) -> np.ndarray:
-        """
-        Retrieve segmented camera image.
-
-        Returns:
-            Segmented camera image as numpy array
-        """
-        return self.get_image(CommandMode.SEGMENTED_IMAGE)
+    
+    def get_state_data(self):
+        self._send_command(185)
+        length = int.from_bytes(self.socket.recv(8), "big")
+        return json.loads(self._receive_data(length))
+    
+    def get_raw_image(self):
+        self._send_command(203)
+        length = int.from_bytes(self.socket.recv(8), "big")
+        data = self._receive_data(length)
+        return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+    
+    def get_segmented_image(self):
+        self._send_command(31)
+        length = int.from_bytes(self.socket.recv(8), "big")
+        data = self._receive_data(length)
+        return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
 
 
+# =============================================================================
+# VISUALIZATION
+# =============================================================================
 
-def parse_arguments():
-    """
-    Parse command-line arguments.
+def draw_visualization(image, angle, speed, road_points, curvature):
+    """Draw enhanced visualization."""
+    vis = image.copy()
+    h, w = vis.shape[:2]
+    cx = w // 2
+    
+    # Draw center line
+    cv2.line(vis, (cx, 0), (cx, h), (0, 255, 0), 1)
+    
+    # Draw look-ahead regions (matching RoadDetector)
+    regions = [(0.20, 0.35), (0.40, 0.55), (0.65, 0.80)]
+    colors = [(255, 100, 100), (100, 255, 100), (100, 100, 255)]
+    
+    for i, ((start, end), color) in enumerate(zip(regions, colors)):
+        y1, y2 = int(h * start), int(h * end)
+        cv2.rectangle(vis, (0, y1), (w, y2), color, 1)
+    
+    # Draw detected road points and connect them
+    valid_points = [p for p in road_points if p is not None]
+    for i, point in enumerate(valid_points):
+        color = colors[i] if i < len(colors) else (255, 255, 255)
+        cv2.circle(vis, point, 6, color, -1)
+        cv2.circle(vis, point, 8, (255, 255, 255), 1)
+    
+    # Draw path line through points
+    if len(valid_points) >= 2:
+        for i in range(len(valid_points) - 1):
+            cv2.line(vis, valid_points[i], valid_points[i + 1], (0, 255, 255), 2)
+    
+    # Draw steering arrow from bottom center to nearest road point
+    if valid_points:
+        cv2.arrowedLine(vis, (cx, h - 10), valid_points[-1], (0, 255, 255), 2)
+    
+    # Info panel
+    cv2.rectangle(vis, (5, 5), (160, 100), (0, 0, 0), -1)
+    cv2.rectangle(vis, (5, 5), (160, 100), (255, 255, 255), 1)
+    
+    cv2.putText(vis, f"Angle: {angle:+d}", (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+    cv2.putText(vis, f"Speed: {speed}", (10, 45),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+    cv2.putText(vis, f"Curve: {curvature:.2f}", (10, 65),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 100), 1)
+    
+    # Direction indicator
+    if angle < -3:
+        direction = "<< LEFT"
+        color = (0, 165, 255)
+    elif angle > 3:
+        direction = "RIGHT >>"
+        color = (255, 165, 0)
+    else:
+        direction = "STRAIGHT"
+        color = (0, 255, 0)
+    cv2.putText(vis, direction, (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+    
+    return vis
 
-    Returns:
-        Parsed arguments namespace
-    """
-    parser = argparse.ArgumentParser(
-        description='Autonomous Vehicle Client - Connect to AV simulation server',
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python client.py                    # Connect to default 127.0.0.1:11000
-  python client.py 11001              # Connect to 127.0.0.1:11001
-  python client.py --host 192.168.1.10 --port 11000
-  python client.py --timeout 10       # Set 10 second timeout
-        """
-    )
 
-    parser.add_argument(
-        'port',
-        nargs='?',
-        type=int,
-        default=11000,
-        help='Server port (default: 11000)'
-    )
-
-    parser.add_argument(
-        '--host',
-        type=str,
-        default='127.0.0.1',
-        help='Server hostname or IP address (default: 127.0.0.1)'
-    )
-
-    parser.add_argument(
-        '--timeout',
-        type=float,
-        default=5.0,
-        help='Socket timeout in seconds (default: 5.0)'
-    )
-
-    parser.add_argument(
-        '--debug',
-        action='store_true',
-        help='Disable debug messages'
-    )
-
-    return parser.parse_args()
-
-
-def calculate_steering_angle(segmented_image: np.ndarray) -> Tuple[int, np.ndarray]:
-    """
-    Calculate steering angle based on segmented lane image.
-
-    Args:
-        segmented_image: Segmented camera image with lane markings (BGR format)
-
-    Returns:
-        Tuple of (steering angle command, visualization image)
-    """
-    # Get image dimensions
-    height, width = segmented_image.shape[:2]
-
-    # Create visualization image
-    vis_image = segmented_image.copy()
-
-    # Define road color in BGR format (magenta/purple road)
-    road_color_bgr = np.array([255, 21, 180])
-
-    # Create mask for road color (with some tolerance)
-    lower_bound = np.array([240, 10, 165])
-    upper_bound = np.array([255, 35, 195])
-    road_mask = cv2.inRange(segmented_image, lower_bound, upper_bound)
-
-    # Focus on bottom half of image (closer road region for steering)
-    roi_height = height // 2
-    roi = road_mask[roi_height:, :]
-
-    # Draw ROI boundary
-    cv2.line(vis_image, (0, roi_height), (width, roi_height), (0, 255, 255), 2)
-
-    # Find road center using moments
-    moments = cv2.moments(roi)
-
-    # Image center
-    image_center = width // 2
-
-    # Draw image center line
-    cv2.line(vis_image, (image_center, 0), (image_center, height), (0, 255, 0), 2)
-
-    if moments['m00'] == 0:
-        # No road detected, go straight
-        cv2.putText(vis_image, "NO ROAD DETECTED", (10, 30),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        return 0, vis_image
-
-    # Calculate centroid of detected road
-    cx = int(moments['m10'] / moments['m00'])
-    cy = int(moments['m01'] / moments['m00']) + roi_height
-
-    # Draw road centroid
-    cv2.circle(vis_image, (cx, cy), 8, (0, 0, 255), -1)
-    cv2.circle(vis_image, (cx, cy), 10, (255, 255, 255), 2)
-
-    # Draw steering direction line
-    cv2.line(vis_image, (image_center, height - 10), (cx, cy), (0, 255, 255), 3)
-    cv2.arrowedLine(vis_image, (image_center, height - 10), (cx, cy), (0, 255, 255), 2, tipLength=0.3)
-
-    # Calculate offset from center
-    offset = cx - image_center
-
-    # Convert offset to steering angle (-25 to +25)
-    max_angle = 25
-    steering_angle = int(np.clip(offset / (width / 2) * max_angle, -max_angle, max_angle))
-
-    # Add text overlay
-    cv2.putText(vis_image, f"Angle: {steering_angle:+d}", (10, 30),
-               cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-    cv2.putText(vis_image, f"Offset: {offset:+d}px", (10, 60),
-               cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
-
-    # Draw steering direction indicator
-    direction = "LEFT" if steering_angle < 0 else "RIGHT" if steering_angle > 0 else "STRAIGHT"
-    color = (0, 165, 255) if steering_angle < 0 else (0, 255, 255) if steering_angle > 0 else (0, 255, 0)
-    cv2.putText(vis_image, direction, (10, 90),
-               cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-
-    return steering_angle, vis_image
-
+# =============================================================================
+# MAIN
+# =============================================================================
 
 def main():
-    """Main execution loop for AV client demonstration."""
-    args = parse_arguments()
-
-    print(f"[CONFIG] Connecting to {args.host}:{args.port} (timeout: {args.timeout}s)")
-
+    parser = argparse.ArgumentParser(description='AV Client - Improved Control')
+    parser.add_argument('port', nargs='?', type=int, default=11000)
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--timeout', type=float, default=5.0)
+    args = parser.parse_args()
+    
+    # Fixed speed settings - change here manually
+    MAX_SPEED = 65
+    MIN_SPEED = 20
+    
+    # Initialize controllers
+    road_detector = RoadDetector()
+    speed_controller = PredictiveSpeedController(
+        max_speed=MAX_SPEED, 
+        min_speed=MIN_SPEED
+    )
+    steering_controller = PurePursuitSteering()
+    traffic_detector = create_detector_for_simulation()
+    turn_controller = TurnController()
+    
+    print(f"Speed range: {MIN_SPEED} - {MAX_SPEED}")
+    print("Traffic signal detection: ENABLED")
+    print("Turn execution: ENABLED")
+    print("Press 'q' to quit\n")
+    
     try:
-        with AVClient(host=args.host, port=args.port, timeout=args.timeout) as client:
-            print("[INFO] Starting main loop. Press 'q' to exit.\n")
+        with AVClient(args.host, args.port, args.timeout) as client:
             while True:
-                # print("[LOOP] Fetching vehicle data...")
-
-                # Your application logic here
-
-                # Retrieve vehicle data
-                state = client.get_state_data()
-                raw_image = client.get_raw_image()
-                segmented_image = client.get_segmented_image()
-
-                # Calculate steering angle from segmented image
-                steering_angle, vis_image = calculate_steering_angle(segmented_image)
-
-                # Display data
-                # print(f"[DATA] State: {state}")
-                print(f"[CONTROL] Steering angle: {steering_angle}")
-                cv2.imshow('Raw Camera', raw_image)
-                cv2.imshow('Steering Visualization', vis_image)
-
-                # Send control commands (max speed: 90, max angle: ±25)
-                client.set_control(speed=20, angle=steering_angle)
-
-                # Exit on 'q' key
-                key = cv2.waitKey(1)
-                if key == ord('q'):
-                    print("[INFO] Exit requested by user")
+                # Get images
+                raw = client.get_raw_image()
+                segmented = client.get_segmented_image()
+                client.get_state_data()
+                
+                # Detect road at multiple points
+                road_points, weighted_offset, curvature = road_detector.detect(segmented)
+                
+                # Detect traffic signals (use both raw and segmented)
+                traffic_results = traffic_detector.detect(raw, segmented)
+                
+                # Calculate steering
+                angle = steering_controller.compute(
+                    weighted_offset, 
+                    road_points, 
+                    segmented.shape[1],
+                    curvature
+                )
+                
+                # Calculate speed (predictive)
+                speed = speed_controller.compute(angle, curvature)
+                
+                # =============================================================
+                # TURN CONTROLLER - Execute turns based on signs
+                # =============================================================
+                angle, speed = turn_controller.update(
+                    angle, speed, traffic_results, segmented
+                )
+                
+                # =============================================================
+                # TRAFFIC SIGNAL RESPONSE (when not turning)
+                # =============================================================
+                SIGN_SPEED = 30
+                
+                if traffic_results['sign_detected'] and not turn_controller.is_turning():
+                    speed = min(speed, SIGN_SPEED)
+                
+                # Send control
+                client.set_control(speed=speed, angle=angle)
+                
+                # Display
+                vis = draw_visualization(segmented, angle, speed, road_points, curvature)
+                vis = turn_controller.draw_status(vis)  # Add turn status
+                
+                # Draw traffic detection on raw image
+                raw_with_traffic = traffic_detector.draw_detections(raw, traffic_results)
+                
+                cv2.imshow('Camera', raw_with_traffic)
+                cv2.imshow('Control', vis)
+                
+                if cv2.waitKey(1) == ord('q'):
                     break
-
-    except KeyboardInterrupt:
-        print("\nInterrupted by user")
-    except AVClientError as e:
-        print(f"AV Client error: {e}")
+                    
     except Exception as e:
-        print(f"Unexpected error: {e}")
+        print(f"Error: {e}")
     finally:
         cv2.destroyAllWindows()
 
